@@ -220,10 +220,10 @@ func New(prog *compiler.Program, g *expv1alpha1.Graph, opts ...Option) *Runtime 
 	}
 	// Compute one-based reverse-topological apply orders. Nodes are
 	// already in topological order (dependencies precede dependents), so a
-	// single forward pass yields order(n) = 1 + max(order(deps)); leaves = 1.
-	// Def nodes (e.g. the synthetic `schema`/instance node) are excluded from
-	// the depth calculation and never stamped: apply orders cover only real
-	// resource nodes.
+	// single forward pass yields order(n) = 1 + max(depth(deps)); leaves = 1.
+	// A def node publishes data but owns no object, so it is never stamped. It
+	// passes through the depth of the nodes it reads, so a resource that depends
+	// on another resource only through a def still sorts after it.
 	//
 	// These absolute layer values are REVISION-LOCAL, not a stable identifier:
 	// they depend on the graph's shape this revision, so an equivalent resource
@@ -236,20 +236,20 @@ func New(prog *compiler.Program, g *expv1alpha1.Graph, opts ...Option) *Runtime 
 	// stamped by different revisions still delete safely (see
 	// controller/instance/deletion.go highestDeletionWave).
 	rt.applyOrders = make(map[string]int, len(rt.nodes))
+	depth := make(map[string]int, len(rt.nodes))
 	for _, n := range rt.nodes {
+		maxDep := 0
+		for _, depID := range n.spec.HardDepIDs() {
+			if d := depth[depID]; d > maxDep {
+				maxDep = d
+			}
+		}
 		if n.Kind() == compiler.NodeKindDef {
+			depth[n.ID()] = maxDep
 			continue
 		}
-		order := 1
-		for _, depID := range n.spec.HardDepIDs() {
-			dep, ok := rt.byID[depID]
-			if !ok || dep.Kind() == compiler.NodeKindDef {
-				continue
-			}
-			if d := rt.applyOrders[depID]; d+1 > order {
-				order = d + 1
-			}
-		}
+		order := maxDep + 1
+		depth[n.ID()] = order
 		rt.applyOrders[n.ID()] = order
 	}
 	return rt

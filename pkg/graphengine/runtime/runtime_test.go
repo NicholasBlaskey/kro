@@ -131,3 +131,41 @@ func TestRuntime(t *testing.T) {
 		})
 	}
 }
+
+// TestApplyOrderThroughDef checks that a resource reading another resource
+// only through a def still sorts into a later wave, and that the def itself is
+// never stamped.
+func TestApplyOrderThroughDef(t *testing.T) {
+	t.Parallel()
+	dep := func(ids ...string) []compiler.Dependency {
+		out := make([]compiler.Dependency, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, compiler.Dependency{ID: id})
+		}
+		return out
+	}
+	prog := &compiler.Program{
+		Nodes: map[string]*compiler.Node{
+			"first":     {ID: "first", Kind: compiler.NodeKindTemplate},
+			"mid":       {ID: "mid", Kind: compiler.NodeKindDef, Dependencies: dep("first")},
+			"mid2":      {ID: "mid2", Kind: compiler.NodeKindDef, Dependencies: dep("mid")},
+			"last":      {ID: "last", Kind: compiler.NodeKindTemplate, Dependencies: dep("mid2")},
+			"unrelated": {ID: "unrelated", Kind: compiler.NodeKindTemplate},
+			"seed":      {ID: "seed", Kind: compiler.NodeKindDef},
+			"fromseed":  {ID: "fromseed", Kind: compiler.NodeKindTemplate, Dependencies: dep("seed")},
+		},
+		TopologicalOrder: []string{"first", "unrelated", "seed", "mid", "fromseed", "mid2", "last"},
+	}
+	rt := New(prog, minimalGraph())
+
+	want := map[string]int{"first": 1, "unrelated": 1, "fromseed": 1, "last": 2}
+	for id, order := range want {
+		got, ok := rt.ApplyOrder(id)
+		assert.True(t, ok, id)
+		assert.Equal(t, order, got, id)
+	}
+	for _, id := range []string{"mid", "mid2", "seed"} {
+		_, ok := rt.ApplyOrder(id)
+		assert.False(t, ok, "def %s must not be stamped", id)
+	}
+}
