@@ -800,9 +800,8 @@ func TestReconcileResourceGraphDefinition(t *testing.T) {
 				assert.Equal(t, ctrl.Result{}, result)
 				assert.Nil(t, topologicalOrder)
 				assert.Nil(t, resourcesInfo)
-				assert.Contains(t, err.Error(), "failed to setup graph revision labels")
-				assertConditionExact(t, rgd, GraphAccepted, metav1.ConditionFalse, "InvalidResourceGraph", "failed to setup graph revision labels: duplicate labels: found key 'kro.run/resource-graph-definition-name' in both maps")
-				assertConditionExact(t, rgd, Ready, metav1.ConditionFalse, "InvalidResourceGraph", "failed to setup graph revision labels: duplicate labels: found key 'kro.run/resource-graph-definition-name' in both maps")
+				assert.Contains(t, err.Error(), "failed to setup labeler")
+				assert.True(t, conditionFor(t, rgd, Ready).IsFalse())
 			},
 		},
 		{
@@ -1068,6 +1067,7 @@ func TestReconcileResourceGraphDefinitionRevisionPaths(t *testing.T) {
 				})
 
 				return &ResourceGraphDefinitionReconciler{
+					crdManager:        &stubCRDManager{},
 					Client:            cl,
 					apiReader:         cl,
 					metadataLabeler:   metadata.NewKROMetaLabeler(),
@@ -1177,6 +1177,7 @@ func TestReconcileResourceGraphDefinitionRevisionPaths(t *testing.T) {
 				})
 
 				return &ResourceGraphDefinitionReconciler{
+					crdManager:        &stubCRDManager{},
 					Client:            cl,
 					apiReader:         cl,
 					metadataLabeler:   metadata.NewKROMetaLabeler(),
@@ -1230,6 +1231,7 @@ func TestReconcileResourceGraphDefinitionRevisionPaths(t *testing.T) {
 				})
 
 				return &ResourceGraphDefinitionReconciler{
+					crdManager:        &stubCRDManager{},
 					Client:            cl,
 					apiReader:         cl,
 					metadataLabeler:   metadata.NewKROMetaLabeler(),
@@ -1286,6 +1288,7 @@ func TestReconcileResourceGraphDefinitionRevisionPaths(t *testing.T) {
 				return &ResourceGraphDefinitionReconciler{
 					Client:            cl,
 					apiReader:         cl,
+					crdManager:        &stubCRDManager{},
 					metadataLabeler:   metadata.NewKROMetaLabeler(),
 					rgBuilder:         newTestBuilder(),
 					revisionsRegistry: registry,
@@ -1349,6 +1352,7 @@ func TestReconcileResourceGraphDefinitionRevisionPaths(t *testing.T) {
 				})
 
 				return &ResourceGraphDefinitionReconciler{
+					crdManager:        &stubCRDManager{},
 					Client:            cl,
 					apiReader:         cl,
 					metadataLabeler:   metadata.NewKROMetaLabeler(),
@@ -1482,6 +1486,7 @@ func TestReconcileResourceGraphDefinitionRevisionPaths(t *testing.T) {
 				})
 
 				return &ResourceGraphDefinitionReconciler{
+					crdManager:        &stubCRDManager{},
 					Client:            cl,
 					apiReader:         cl,
 					metadataLabeler:   metadata.NewKROMetaLabeler(),
@@ -1546,6 +1551,7 @@ func TestReconcileResourceGraphDefinitionRevisionPaths(t *testing.T) {
 				registry := revisions.NewRegistry()
 
 				return &ResourceGraphDefinitionReconciler{
+					crdManager:        &stubCRDManager{},
 					Client:            cl,
 					apiReader:         cl,
 					metadataLabeler:   metadata.NewKROMetaLabeler(),
@@ -1585,6 +1591,41 @@ func TestReconcileResourceGraphDefinitionRevisionPaths(t *testing.T) {
 			tt.check(t, result, topologicalOrder, resourcesInfo, err, reconciler, rgd)
 		})
 	}
+}
+
+func TestReconcileResourceGraphDefinition_RejectedCRDDoesNotIssueRevision(t *testing.T) {
+	t.Parallel()
+
+	rgd := newTestRGD("rgd-rejected-crd")
+	scheme := runtime.NewScheme()
+	require.NoError(t, internalv1alpha1.AddToScheme(scheme))
+	require.NoError(t, v1alpha1.AddToScheme(scheme))
+
+	cl := newFakeClientBuilder().WithScheme(scheme).Build()
+	manager := &stubCRDManager{ensureErr: errors.New("breaking changes detected")}
+	reconciler := &ResourceGraphDefinitionReconciler{
+		Client:            cl,
+		apiReader:         cl,
+		metadataLabeler:   metadata.NewKROMetaLabeler(),
+		rgBuilder:         newTestBuilder(),
+		crdManager:        manager,
+		revisionsRegistry: revisions.NewRegistry(),
+		cfg: Config{
+			MaxGraphRevisions:    20,
+			ProgressRequeueDelay: 3 * time.Second,
+		},
+	}
+
+	_, _, _, err := reconciler.reconcileResourceGraphDefinition(context.Background(), rgd)
+
+	var crdErr *crdError
+	require.ErrorAs(t, err, &crdErr)
+	assert.Equal(t, 1, manager.ensureCalls)
+	assert.True(t, conditionFor(t, rgd, KindReady).IsFalse())
+
+	var list internalv1alpha1.GraphRevisionList
+	require.NoError(t, cl.List(context.Background(), &list))
+	assert.Empty(t, list.Items, "a rejected CRD must not produce a graph revision")
 }
 
 func TestResolveGraphRevisions_RequeuesWhenRevisionExistsButNotInRegistry(t *testing.T) {

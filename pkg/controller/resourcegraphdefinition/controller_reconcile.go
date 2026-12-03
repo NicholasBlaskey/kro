@@ -136,12 +136,24 @@ func (r *ResourceGraphDefinitionReconciler) reconcileResourceGraphDefinition(
 		log.V(1).Info("building resource graph definition", "reason", reason)
 		// TODO(amine): replace with a lighter validation-only pass that doesn't
 		// produce a full compiled graph.
-		if _, _, err := r.buildResourceGraphDefinition(ctx, rgd); err != nil {
+		candidate, _, err := r.buildResourceGraphDefinition(ctx, rgd)
+		if err != nil {
 			resolutionResult = graphRevisionResolutionResultFailed
 			mark.ResourceGraphInvalid(err.Error())
 			return ctrl.Result{}, nil, nil, err
 		}
 		mark.ResourceGraphValid()
+
+		// Instances follow the latest revision, so a revision must not be
+		// issued for a spec whose CRD the cluster rejects.
+		candidateLabeler, err := r.instanceLabeler(rgd, mark)
+		if err == nil {
+			err = r.ensureCRD(ctx, rgd, candidate, candidateLabeler, mark)
+		}
+		if err != nil {
+			resolutionResult = graphRevisionResolutionResultFailed
+			return ctrl.Result{}, nil, nil, err
+		}
 
 		revision := max(rgd.Status.LastIssuedRevision, latestRevisionView.RevisionNumber) + 1
 		createdGR, createErr := r.createGraphRevision(ctx, rgd, revision, currentSpecHash)
@@ -374,36 +386,59 @@ func (r *ResourceGraphDefinitionReconciler) ensureResourceGraphDefinitionControl
 	return nil
 }
 
+// instanceLabeler returns the labeler used to stamp the CRD and instance
+// resources of rgd.
+func (r *ResourceGraphDefinitionReconciler) instanceLabeler(rgd *v1alpha1.ResourceGraphDefinition, mark *ConditionsMarker) (metadata.Labeler, error) {
+	instanceLabeler, err := r.metadataLabeler.Merge(metadata.NewResourceGraphDefinitionLabeler(rgd))
+	if err != nil {
+		mark.FailedLabelerSetup(err.Error())
+		return nil, fmt.Errorf("failed to setup labeler: %w", err)
+	}
+	return instanceLabeler, nil
+}
+
+// ensureCRD applies the instance CRD for processedRGD and records the
+// KindReady condition.
+func (r *ResourceGraphDefinitionReconciler) ensureCRD(
+	ctx context.Context,
+	rgd *v1alpha1.ResourceGraphDefinition,
+	processedRGD *graph.Graph,
+	instanceLabeler metadata.Labeler,
+	mark *ConditionsMarker,
+) error {
+	crd := processedRGD.CRD
+	instanceLabeler.ApplyLabels(&crd.ObjectMeta)
+
+	ctrl.LoggerFrom(ctx).V(1).Info("ensuring resource graph definition CRD")
+	allowBreakingChanges := rgd.Annotations[v1alpha1.AllowBreakingChangesAnnotation] == "true"
+	if err := r.ensureResourceGraphDefinitionCRD(ctx, crd, allowBreakingChanges); err != nil {
+		mark.KindUnready(err.Error())
+		return err
+	}
+	crd, err := r.crdManager.Get(ctx, crd.Name)
+	if err != nil {
+		mark.KindUnready(err.Error())
+	} else {
+		mark.KindReady(crd.Status.AcceptedNames.Kind)
+	}
+	return nil
+}
+
 func (r *ResourceGraphDefinitionReconciler) ensureServingState(
 	ctx context.Context,
 	rgd *v1alpha1.ResourceGraphDefinition,
 	processedRGD *graph.Graph,
 	mark *ConditionsMarker,
 ) ([]string, []v1alpha1.ResourceInformation, error) {
-	log := ctrl.LoggerFrom(ctx)
-
 	resourcesInfo := resourcesInfoFromGraph(processedRGD)
 
-	rgdLabeler := metadata.NewResourceGraphDefinitionLabeler(rgd)
-	instanceLabeler, err := r.metadataLabeler.Merge(rgdLabeler)
+	instanceLabeler, err := r.instanceLabeler(rgd, mark)
 	if err != nil {
-		mark.FailedLabelerSetup(err.Error())
-		return nil, nil, fmt.Errorf("failed to setup labeler: %w", err)
+		return nil, nil, err
 	}
 
-	crd := processedRGD.CRD
-	instanceLabeler.ApplyLabels(&crd.ObjectMeta)
-
-	log.V(1).Info("ensuring resource graph definition CRD")
-	allowBreakingChanges := rgd.Annotations[v1alpha1.AllowBreakingChangesAnnotation] == "true"
-	if err := r.ensureResourceGraphDefinitionCRD(ctx, crd, allowBreakingChanges); err != nil {
-		mark.KindUnready(err.Error())
+	if err := r.ensureCRD(ctx, rgd, processedRGD, instanceLabeler, mark); err != nil {
 		return processedRGD.TopologicalOrder, resourcesInfo, err
-	}
-	if crd, err = r.crdManager.Get(ctx, crd.Name); err != nil {
-		mark.KindUnready(err.Error())
-	} else {
-		mark.KindReady(crd.Status.AcceptedNames.Kind)
 	}
 
 	if err := r.ensureResourceGraphDefinitionController(ctx, rgd, processedRGD, instanceLabeler); err != nil {
